@@ -1287,6 +1287,13 @@ void callback_wrapper_trampoline(lispobj __attribute__((unused)) arg0,
                                  lispobj __attribute__((unused)) arg1,
                                  lispobj __attribute__((unused)) arg2) { }
 # endif
+# ifdef LISP_FEATURE_SB_EFFECTS
+// The standalone monitor has no running threads to sample.
+lispobj *stack_segment_next_resumer(__attribute__((unused)) struct thread *th,
+                                    __attribute__((unused)) void **cursor,
+                                    __attribute__((unused)) uword_t *start,
+                                    __attribute__((unused)) uword_t *end) { return 0; }
+# endif
 void set_thread_state(struct thread *thread, char state, bool sigblocked) {
     lose("can't set_thread_state %p %d %d", thread, state, sigblocked);
 }

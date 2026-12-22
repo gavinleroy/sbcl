@@ -128,6 +128,7 @@ void gc_show_pte(lispobj obj, FILE* f)
 }
 
 static uword_t verify_range(lispobj* start, lispobj* end, void* arg);
+static int verify_pointer(lispobj thing, lispobj *where, struct verify_state *state);
 static int verify(lispobj start, lispobj* end, struct verify_state* state, int flags)
 {
     int savedflags = state->flags;
@@ -188,6 +189,15 @@ int verify_heap(__attribute__((unused)) lispobj* cur_thread_approx_stackptr,
         if (verify((lispobj)th->binding_stack_start,
                    get_binding_stack_pointer(th), &state,
                    VERIFYING_UNFORMATTED)) goto out;
+#ifdef LISP_FEATURE_SB_EFFECTS
+        for_each_inactive_stack(seg, th) {
+            if (verify((lispobj)seg->binding_start, seg->binding_end, &state,
+                       VERIFYING_UNFORMATTED)) goto out;
+            // Control stacks may also contain headers of dynamic-extent objects.
+            for (lispobj *p = seg->control_start; p < seg->control_end; ++p)
+                if (is_lisp_pointer(*p) && verify_pointer(*p, p, &state)) goto out;
+        }
+#endif
         if (verbose)
             fprintf(stderr, " [thread TLS]");
         if (verify((lispobj)&th->lisp_thread,
@@ -222,8 +232,6 @@ int verify_heap(__attribute__((unused)) lispobj* cur_thread_approx_stackptr,
     }
     return state.nerrors;
 }
-
-static int verify_pointer(lispobj thing, lispobj *where, struct verify_state *state);
 
 #define CHECK(pointer, where) if (verify_pointer(pointer, where, state)) return 1
 #define CHECK_LINKAGE_CELL(index, where) CHECK(linkage_cell_function(index), where)

@@ -235,6 +235,10 @@ sufficiently motivated to do lengthy fixes."
   #-elf "")
   (declare (ignore environment-name))
   (declare (ignorable root-structures))
+  #+sb-effects
+  (unless (zerop (sap-int (sb-vm::current-thread-offset-sap
+                           sb-vm::thread-inactive-stacks-slot)))
+    (error "Cannot save a core with inactive stacks."))
   (unless toplevel-supplied
     (setq toplevel #'toplevel-init))
   (when (and callable-exports toplevel-supplied)

@@ -3352,6 +3352,7 @@ stuff like SB-DEBUG::*TRACED-FUNS*.")
            "*DEBUG-PRINT-VARIABLE-ALIST*"
            "*FLUSH-DEBUG-ERRORS*" "*IN-THE-DEBUGGER*"
            "*METHOD-FRAME-STYLE*"
+           #+sb-effects "*SHOW-EFFECT-INTERNAL-FRAMES*"
            "*TRACE-INDENTATION-STEP*" "*MAX-TRACE-INDENTATION*"
            "ARG"
            "INTERNAL-DEBUG" "VAR"
@@ -3443,6 +3444,23 @@ stuff like SB-DEBUG::*TRACED-FUNS*.")
         "SB-INT" "SB-EXT" "SB-KERNEL" "SB-VM"
         "SB-SYS" "SB-C")
   (:shadow "SEGMENT" "MAKE-SEGMENT"))
+
+#+sb-effects
+(defpackage "SB-EFFECTS"
+  (:documentation "public (but experimental): one-shot effect handlers")
+  (:use "CL" "SB-INT" "SB-KERNEL" "SB-SYS" "SB-ALIEN")
+  (:export "DEFFECT" "PERFORM"
+           "HANDLE" "HANDLE-SHALLOW"
+           "RESUME" "RESUME-WITH"
+           "DISCONTINUE" "DISCONTINUE-WITH" "CANCEL"
+           "RESUMPTION" "RESUMPTION-P" "RESUMPTION-OWNER"
+           "RESUMPTION-OPERATION" "RESUMPTION-STATE" "LIST-RESUMPTIONS"
+           "MAP-RESUMPTION-BACKTRACE" "LIST-RESUMPTION-BACKTRACE"
+           "PRINT-RESUMPTION-BACKTRACE"
+           "UNHANDLED-EFFECT" "EFFECT-OPERATION" "EFFECT-ARGUMENTS"
+           "EFFECT-BARRIER" "UNSAFE-RESUMPTION-ESCAPE"
+           "CONSUMED-RESUMPTION" "WRONG-RESUMPTION-THREAD"
+           "WRONG-RESUMPTION-MODE"))
 
 (defpackage "SB-THREAD"
   (:documentation "public (but low-level): native thread support")

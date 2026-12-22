@@ -1785,7 +1785,9 @@ void visit_freed_objects(char __attribute__((unused)) *start,
  * hence it might get a card-spanning filler. It has to do something to ensure
  * that no card will see garbage if scanned from its base address.
  * To achieve that, an extra filler may be needed at the start of any spanned card.
- * The sizes of extra fillers don't have to sum up to the total filler size.
+ * On SMALL_MIXED pages heap_scavenge must finish exactly at the card
+ * boundary, so split the gap into disjoint fillers, one per card.
+ * On BOXED and CONS the extra fillers can overlap the first filler.
  * They serve the vital purpose of getting descriptors_scavenge() to skip a
  * portion of the card they're on, but those fillers are never visited in a
  * heap walk that steps by object from a page's page_scan_start.
@@ -1810,12 +1812,19 @@ void deposit_filler(char* from, char* to) {
      */
     if (page_table[page].type == PAGE_TYPE_BOXED) memset(from, 0, nbytes);
 
+    if (page_table[page].type == PAGE_TYPE_SMALL_MIXED) {
+        while (addr_to_card_index(from) != addr_to_card_index(to-1)) {
+            char* next = PTR_ALIGN_DOWN(from, GENCGC_CARD_BYTES) + GENCGC_CARD_BYTES;
+            *(lispobj*)from = make_filler_header((next - from) >> WORD_SHIFT);
+            from = next;
+        }
+        nwords = (to - from) >> WORD_SHIFT;
+    }
     *(lispobj*)from = make_filler_header(nwords);
     long unsigned last_card;
     switch (page_table[page].type) {
     case PAGE_TYPE_BOXED:
     case PAGE_TYPE_CONS:
-    case PAGE_TYPE_SMALL_MIXED:
         last_card = addr_to_card_index(to-1);
         while (addr_to_card_index(from) != last_card) {
             from = PTR_ALIGN_DOWN(from, GENCGC_CARD_BYTES) + GENCGC_CARD_BYTES;
@@ -2552,10 +2561,10 @@ static page_index_t scan_mixed_root_cards(page_index_t page, generation_index_t 
                 if (card_dirtyp(card)) {
                     lispobj* end = start + WORDS_PER_CARD;
                     if (end > limit) end = limit;
-                    // heap_scavenge doesn't take kindly to inverted start+end
-                    if (start < limit) {
-                        heap_scavenge(start,  limit);
-                        if (!card_stickymarked_p(card) && !range_dirty_p(start, limit, gen))
+                    // A younger pointer on a later card must not keep this one dirty.
+                    if (start < end) {
+                        heap_scavenge(start, end);
+                        if (!card_stickymarked_p(card) && !range_dirty_p(start, end, gen))
                             gc_card_mark[card] = CARD_UNMARKED;
                     } else
                         gc_card_mark[card] = CARD_UNMARKED;
@@ -3081,12 +3090,12 @@ static void __attribute__((unused)) maybe_pin_code(lispobj addr) {
             immobile_space_preserve_pointer((void*)addr);
         return;
     }
-    if (immune_set_memberp(page)) return;
+    if (compacting_p() && immune_set_memberp(page)) return;
 
+    /* A return PC can be the only reference to the code. Unlike an
+     * explicit pin, it must mark the code even in a nonmoving GC. */
     struct code* code = (struct code*)dynamic_space_code_from_pc((char *)addr);
-    if (code) {
-        pin_exact_root(make_lispobj(code, OTHER_POINTER_LOWTAG));
-    }
+    if (code) pin_object(make_lispobj(code, OTHER_POINTER_LOWTAG));
 }
 #endif
 
@@ -3137,6 +3146,18 @@ static void semiconservative_pin_stack(struct thread* th,
 
 static int boxed_registers[] = BOXED_REGISTERS;
 
+#ifndef reg_RA
+/* Walk from the innermost frame. The frame with no caller is a sentinel,
+ * so its return address is not a root. */
+static void pin_call_chain(lispobj *cfp)
+{
+    while (cfp && cfp[0]) {
+        maybe_pin_code(cfp[1]);
+        cfp = (lispobj*)cfp[0];
+    }
+}
+#endif
+
 static void pin_call_chain_and_boxed_registers(struct thread* th) {
 #ifdef reg_RA
     lispobj *object_ptr;
@@ -3149,23 +3170,11 @@ static void pin_call_chain_and_boxed_registers(struct thread* th) {
          object_ptr++)
         maybe_pin_code(*object_ptr);
 #else
-    /* Pin all (condemned) code objects pointed to by the chain of in-flight calls
-     * based on scanning from the innermost frame pointer. This relies on an exact backtrace,
-     * which some of our architectures have trouble obtaining. But it's theoretically
-     * more efficient to do it this way versus looking at all stack words to see
-     * whether each points to a code object. */
-    lispobj *cfp = access_control_frame_pointer(th);
-
-    if (cfp) {
-        while (1) {
-            lispobj* ocfp = (lispobj *) cfp[0];
-            lispobj lr = cfp[1];
-            if (ocfp == 0)
-                break;
-            maybe_pin_code(lr);
-            cfp = ocfp;
-        }
-    }
+    pin_call_chain(access_control_frame_pointer(th));
+#ifdef LISP_FEATURE_SB_EFFECTS
+    for_each_inactive_stack(seg, th)
+        pin_call_chain(seg->cfp);
+#endif
 #endif
 
     int i = fixnum_value(read_TLS(FREE_INTERRUPT_CONTEXT_INDEX,th));
@@ -3188,7 +3197,9 @@ static void pin_call_chain_and_boxed_registers(struct thread* th) {
 #ifdef LISP_FEATURE_SOFT_CARD_MARKS
                 impart_mark_stickiness(word);
 #endif
-                pin_exact_root(word);
+                // A saved register, like a return PC, can be the only root.
+                if (compacting_p()) pin_exact_root(word);
+                else gc_mark_obj(word);
             }
         }
     }
@@ -3579,6 +3590,11 @@ garbage_collect_generation(generation_index_t generation, int raise,
         for_each_thread(th) {
             bindingstack_vals_visit(th->binding_stack_start, get_binding_stack_pointer(th),
                                     compacting_p() ? 0 : gc_mark_obj);
+#ifdef LISP_FEATURE_SB_EFFECTS
+            for_each_inactive_stack(seg, th)
+                bindingstack_vals_visit(seg->binding_start, seg->binding_end,
+                                        compacting_p() ? 0 : gc_mark_obj);
+#endif
             /* do the tls as well */
             lispobj* from = &th->lisp_thread;
             lispobj* to = (lispobj*)(SYMBOL(FREE_TLS_INDEX)->value + (char*)th);

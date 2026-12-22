@@ -497,6 +497,9 @@
  ;; :CHENEYGC is curiously missing.
  (:gencgc :auto :retain t)
  (:mark-region-gc nil :retain t)
+ ;; Experimental effect handlers on inactive stacks. make-config.sh enables
+ ;; this on threaded ARM64 Darwin with GENCGC, the only supported target.
+ (:sb-effects :auto :retain t)
 
  ;; Features that are also in
  ;; *FEATURES-POTENTIALLY-AFFECTING-FASL-FORMAT* and would probably

@@ -1597,22 +1597,15 @@ the thrown values will be returned."
       (ir1-convert-progn-body cleanup-ctran next result
                               body))))
 
-(def-ir1-translator unwind-protect
-    ((protected &body cleanup) start next result)
-  "UNWIND-PROTECT protected cleanup*
-
-Evaluate the form PROTECTED, returning its values. The CLEANUP forms are
-evaluated whenever the dynamic scope of the PROTECTED form is exited (either
-due to normal completion or a non-local exit such as THROW)."
+(defun expand-unwind-protect (protected cleanup &key (guard-cleanup t))
+  (declare (ignorable guard-cleanup))
   ;; UNWIND-PROTECT is similar to CATCH, but hairier. We make the
   ;; cleanup forms into a local function so that they can be referenced
   ;; both in the case where we are unwound and in any local exits. We
   ;; use %CLEANUP-FUN on this to indicate that reference by
   ;; %UNWIND-PROTECT isn't "real", and thus doesn't cause creation of
   ;; an XEP.
-  (ir1-convert
-   start next result
-   (with-unique-names (cleanup-fun drop-thru-tag exit-tag)
+  (with-unique-names (cleanup-fun drop-thru-tag exit-tag)
      `(flet ((,cleanup-fun ()
                ,@cleanup
                (values)))
@@ -1627,8 +1620,28 @@ due to normal completion or a non-local exit such as THROW)."
              (return-from ,drop-thru-tag ,protected)))
           (locally
               (declare (optimize (insert-debug-catch 0)))
-            (,cleanup-fun)
-            (%continue-unwind)))))))
+            ;; A suspended non-local cleanup would retain the native
+            ;; unwinder's in-flight destination and value area. Only
+            ;; this stack is unwinding. The cleanup can still run and
+            ;; finish other computations.
+            ,(cond #+sb-effects
+                   (guard-cleanup
+                    `(let ((sb-thread::*effect-capture-barrier*
+                             (if sb-thread::*effect-capture-barrier*
+                                 (sb-effects::cleanup-barrier)
+                                 (or sb-effects::*boundary* :root))))
+                       (,cleanup-fun)))
+                   (t `(,cleanup-fun)))
+            (%continue-unwind))))))
+
+(def-ir1-translator unwind-protect
+    ((protected &body cleanup) start next result)
+  "UNWIND-PROTECT protected cleanup*
+
+Evaluate the form PROTECTED, returning its values. The CLEANUP forms are
+evaluated whenever the dynamic scope of the PROTECTED form is exited (either
+due to normal completion or a non-local exit such as THROW)."
+  (ir1-convert start next result (expand-unwind-protect protected cleanup)))
 
 (def-ir1-translator inspect-unwinding
     ((protected inspect-fun) start next result)
@@ -1673,6 +1686,17 @@ due to normal completion or a non-local exit such as THROW)."
 Call FUNCTION, passing all the values of each VALUES-FORM as arguments,
 values from the first VALUES-FORM making up the first argument, etc."
   (declare (inline make-mv-combination))
+  #+sb-effects
+  ;; MULTIPLE-VALUE-CALL bypasses the RESUME compiler macro. Use the
+  ;; same private entry only when the handle is a single lexical value.
+  ;; An arbitrary first form could supply zero or several arguments.
+  (when (and (equal fun '(function sb-effects::resume))
+             (symbolp (first args))
+             (lambda-var-p (lexenv-find (first args) vars))
+             (not (fun-locally-defined-p 'sb-effects::resume *lexenv*))
+             (not (fun-lexically-notinline-p 'sb-effects::resume)))
+    (setq fun '(function sb-effects::%resume)
+          args (list* (first args) :deep :values (rest args))))
   (let* ((ctran (make-ctran))
          (fun-lvar (make-lvar))
          (node (if args

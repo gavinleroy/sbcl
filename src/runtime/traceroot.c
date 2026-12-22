@@ -330,6 +330,14 @@ static uword_t table_intersect(struct hopscotch_table *tbl1,
     return 0;
 }
 
+static lispobj *find_stack_root(lispobj *start, lispobj *end, int stride,
+                                struct hopscotch_table *targets)
+{
+    for (lispobj *where = start; where < end; where += stride)
+        if (interestingp(*where, targets)) return where;
+    return NULL;
+}
+
 static lispobj examine_threads(struct hopscotch_table* targets,
                                struct hopscotch_table* stack_roots,
                                enum ref_kind *root_kind,
@@ -363,25 +371,35 @@ static lispobj examine_threads(struct hopscotch_table* targets,
             }
         // Examine the binding stack
         *root_kind = BINDING_STACK;
-        where = th->binding_stack_start;
-        end   = get_binding_stack_pointer(th);
-        for( ; where < end ; where += 2)
-            if (interestingp(*where, targets)) {
-                *root_thread = th;
-                *tls_index = where[1];
-                return *where;
-            }
+        where = find_stack_root(th->binding_stack_start, get_binding_stack_pointer(th),
+                                2, targets);
+#ifdef LISP_FEATURE_SB_EFFECTS
+        for_each_inactive_stack(seg, th) {
+            if (where) break;
+            where = find_stack_root(seg->binding_start, seg->binding_end, 2, targets);
+        }
+#endif
+        if (where) {
+            *root_thread = th;
+            *tls_index = where[1];
+            return *where;
+        }
 #ifndef LISP_FEATURE_C_STACK_IS_CONTROL_STACK
         *root_kind = CONTROL_STACK;
         // Examine the control stack
-        where = th->control_stack_start;
-        end = access_control_stack_pointer(th);
-        for ( ; where < end ; ++where)
-            if (interestingp(*where, targets)) {
-                *root_thread = th;
-                *thread_pc = 0;
-                return *where;
-            }
+        where = find_stack_root(th->control_stack_start, access_control_stack_pointer(th),
+                                1, targets);
+#ifdef LISP_FEATURE_SB_EFFECTS
+        for_each_inactive_stack(seg, th) {
+            if (where) break;
+            where = find_stack_root(seg->control_start, seg->control_end, 1, targets);
+        }
+#endif
+        if (where) {
+            *root_thread = th;
+            *thread_pc = 0;
+            return *where;
+        }
 #endif
     }
     *root_kind = HEAP;

@@ -90,7 +90,10 @@ means to wait indefinitely.")
   (unless *exit-in-progress*
     (setf *exit-in-progress* 0))
   (handler-bind ((serious-condition *exit-error-handler*))
-    (call-hooks "exit" *exit-hooks* :on-error :warn)))
+    (call-hooks "exit" *exit-hooks* :on-error :warn)
+    #+sb-effects
+    (when sb-effects::*parked-resumptions*
+      (sb-effects::drain-resumptions))))
 
 ;;; TERMINATE-THREAD as it exists is basically unsuitable for anything other than
 ;;; interactive use, because it uses INTERRUPT-THREAD to unwind through user code.

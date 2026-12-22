@@ -226,6 +226,22 @@
 (defmethod describe-object ((object t) stream)
   (print-standard-describe-header object stream))
 
+;;; A suspended computation is found through its resumption, so say
+;;; where it stopped.
+#+sb-effects
+(defmethod describe-object :after ((object sb-effects:resumption) stream)
+  (when (eq (sb-effects:resumption-owner object) sb-thread:*current-thread*)
+    (let ((frames (ignore-errors
+                   (sb-effects:list-resumption-backtrace object :count 6))))
+      (when frames
+        (format stream "~%Suspended in:~%")
+        (loop for frame in frames
+              for i below 5
+              do (let ((*print-length* 6) (*print-level* 3))
+                   (format stream "  ~D: ~S~%" i frame)))
+        (when (nthcdr 5 frames)
+          (format stream "  ...~%"))))))
+
 (defmethod describe-object ((object cons) stream)
   (print-standard-describe-header object stream)
   (describe-function object nil stream))

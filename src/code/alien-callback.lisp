@@ -115,11 +115,12 @@
 
 (defun enter-alien-callback (index arguments return)
   (declare (optimize speed (safety 0)))
-  (funcall (truly-the function
-                      (svref (sb-kernel:%array-data *alien-callback-functions*)
-                             index))
-           arguments
-           return))
+  (let (#+sb-effects (sb-thread::*effect-capture-barrier* t))
+    (funcall (truly-the function
+                        (svref (sb-kernel:%array-data *alien-callback-functions*)
+                               index))
+             arguments
+             return)))
 
 (defun alien-callback-p (alien)
   "Return true if the alien is associated with a Lisp-side callback."

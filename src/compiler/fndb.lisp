@@ -2674,6 +2674,9 @@
 (defknown sb-debug::funcall-with-debug-io-syntax ((function ((rest-args))) &rest t) *)
 (defknown sb-impl::%print-unreadable-object (t t t &optional (function ())) null)
 
+#+sb-effects
+(defknown sb-effects::%stack-resumption-p (function) boolean (flushable))
+
 #+sb-thread
 (progn
 (defknown (sb-thread::call-with-mutex-timed sb-thread::call-with-recursive-lock-timed)

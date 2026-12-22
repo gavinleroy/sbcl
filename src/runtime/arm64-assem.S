@@ -92,6 +92,44 @@
 
 #define THREAD_SAVED_CSP_OFFSET (- N_WORD_BYTES)
 
+#ifdef LISP_FEATURE_SB_EFFECTS
+        // Called only at a Lisp foreign-call boundary, with signals masked.
+        // x0 = address of the outgoing SP, x1 = incoming SP, x2 = first
+        // entry or NULL. The two SPs can belong to either side of the call.
+        .align 2
+        .global GNAME(switch_effect_stack)
+GNAME(switch_effect_stack):
+        stp     x29,x30, [sp,#-160]!
+        stp     x19,x20, [sp,#16]
+        stp     x21,x22, [sp,#32]
+        stp     x23,x24, [sp,#48]
+        stp     x25,x26, [sp,#64]
+        stp     x27,x28, [sp,#80]
+        stp     d8,d9, [sp,#96]
+        stp     d10,d11, [sp,#112]
+        stp     d12,d13, [sp,#128]
+        stp     d14,d15, [sp,#144]
+        mov     x9,sp
+        str     x9,[x0]
+        mov     sp,x1
+        cbz     x2,1f
+        mov     x29,xzr
+        blr     x2
+        brk     #0              // First entry must switch back, never return.
+1:
+        ldp     d14,d15, [sp,#144]
+        ldp     d12,d13, [sp,#128]
+        ldp     d10,d11, [sp,#112]
+        ldp     d8,d9, [sp,#96]
+        ldp     x27,x28, [sp,#80]
+        ldp     x25,x26, [sp,#64]
+        ldp     x23,x24, [sp,#48]
+        ldp     x21,x22, [sp,#32]
+        ldp     x19,x20, [sp,#16]
+        ldp     x29,x30, [sp],#160
+        ret
+#endif
+
 #ifdef LISP_FEATURE_OS_THREAD_STACK
 	.align 2
 	.global GNAME(funcall1_switching_stack)

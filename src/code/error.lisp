@@ -241,6 +241,12 @@ specification."
                                              `(lambda (temp)
                                                 ,@(unless ll
                                                     `((declare (ignore temp))))
+                                                ;; This block may live on the attached
+                                                ;; parent. Unwind to it before jumping.
+                                                #+sb-effects
+                                                (let ((transfer sb-thread::*effect-capture-barrier*))
+                                                  (when (functionp transfer)
+                                                    (funcall transfer)))
                                                 (return-from ,block
                                                   ,@(and ll '(temp)))))))
                                    annotated-cases)

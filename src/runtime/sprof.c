@@ -253,6 +253,42 @@ static int NO_SANITIZE_MEMORY stabilize(struct trace* trace)
     return changedp;
 }
 
+#ifdef LISP_FEATURE_ARM64
+/* Follow saved frame pointers from FRAME for as long as they stay in
+ * the stack and return into Lisp code. A handled computation has its
+ * own stack. At its first frame go on with the frame that resumed it. */
+static int NO_SANITIZE_MEMORY
+gather_lisp_frames(struct thread* thread, struct call_frame* frame,
+                   struct trace* trace, int len, int limit)
+{
+    uword_t start = (uword_t)thread->control_stack_start;
+    uword_t end = (uword_t)thread->control_stack_end;
+#ifdef LISP_FEATURE_SB_EFFECTS
+    void* stack = 0;
+#endif
+    for (;;) {
+        lispobj lr;
+        if ((uword_t)frame >= start && (uword_t)frame < end
+            && (lr = frame->saved_lra, component_ptr_from_pc((char*)lr))) {
+            STORE_PC(*trace, len, lr);
+            if (++len == limit) break;
+            frame = (void*)frame->old_cont;
+            continue;
+        }
+#ifdef LISP_FEATURE_SB_EFFECTS
+        // Only the first frame of a child stack, which C called, goes
+        // on in another stack. A chain that breaks elsewhere ends here.
+        if ((uword_t)frame == start) {
+            frame = (void*)stack_segment_next_resumer(thread, &stack, &start, &end);
+            if (frame) continue;
+        }
+#endif
+        break;
+    }
+    return len;
+}
+#endif
+
 static int NO_SANITIZE_MEMORY
 gather_trace_from_context(struct thread* thread, os_context_t* context,
                           struct trace* trace, int limit)
@@ -349,17 +385,7 @@ gather_trace_from_context(struct thread* thread, os_context_t* context,
             STORE_PC(*trace, 0, pc);
         }
 
-        for (;;) {
-            if (!in_stack_range((uword_t)frame, thread))
-                break;
-            lr = frame->saved_lra;
-
-            if (!component_ptr_from_pc((char*)lr))
-                break;
-            STORE_PC(*trace, len, lr);
-            if (++len == limit) break;
-            frame = (void*)frame->old_cont;
-        }
+        len = gather_lisp_frames(thread, frame, trace, len, limit);
 #else
         STORE_PC(*trace, 0, pc);
         if (in_stack_range((uword_t)frame, thread) &&
@@ -379,19 +405,7 @@ gather_trace_from_context(struct thread* thread, os_context_t* context,
 #ifdef LISP_FEATURE_ARM64
          if (foreign_function_call_active_p(thread)) {
              struct call_frame* frame = (void*)access_control_frame_pointer(thread);
-             lispobj lr;
-
-             for (;;) {
-                 if (!in_stack_range((uword_t)frame, thread))
-                     break;
-                 lr = frame->saved_lra;
-
-                 if (!component_ptr_from_pc((char*)lr))
-                     break;
-                 STORE_PC(*trace, len, lr);
-                 if (++len == limit) break;
-                 frame = (void*)frame->old_cont;
-             }
+             len = gather_lisp_frames(thread, frame, trace, len, limit);
          }
 #endif
 

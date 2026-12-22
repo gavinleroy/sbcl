@@ -292,11 +292,19 @@
         (error condition))))
 
 (deferr invalid-unwind-error ()
+  ;; The block may belong to the stack of an enclosing effect driver.
+  #+sb-effects
+  (let ((block (sb-vm:context-register *current-internal-error-context*
+                                       sb-vm::r0-offset)))
+    (unless (zerop block)
+      (sb-effects::relay-exit :unwind block *current-internal-error-context*)))
   (error 'simple-control-error
          :format-control
          "attempt to RETURN-FROM a block or GO to a tag that no longer exists"))
 
 (deferr unseen-throw-tag-error (tag)
+  #+sb-effects
+  (sb-effects::relay-exit :throw tag *current-internal-error-context*)
   (let ((text "attempt to THROW to a tag that does not exist: ~S"))
     #+sb-fasteval
     (when (listp tag)

@@ -78,25 +78,43 @@
   (declare (explicit-check))
   (%signal (apply #'coerce-to-condition datum 'simple-condition 'signal arguments)))
 (defun %signal (condition)
-  (let ((handler-clusters *handler-clusters*))
+  (let ((handler-clusters *handler-clusters*)
+        #+sb-effects (sb-thread::*effect-capture-barrier* t))
     (when *break-on-signals*
       (let ((sb-debug:*stack-top-hint* (or sb-debug:*stack-top-hint* '%signal)))
         (maybe-break-on-signal condition)))
-    (do ((cluster (pop handler-clusters) (pop handler-clusters)))
-        ((null cluster)
-         nil)
-      ;; Remove CLUSTER from *HANDLER-CLUSTERS*: if a condition is
-      ;; signaled in either the type test, i.e. (the function (car
-      ;; handler)), or the handler, (the function (cdr handler)), the
-      ;; recursive SIGNAL call should not consider CLUSTER as doing
-      ;; would lead to infinite recursive SIGNAL calls.
-      (let ((*handler-clusters* handler-clusters))
-        (dolist (handler cluster)
-          (let ((test (car (truly-the cons handler))))
-            (when (if (%instancep test) ; a condition classoid cell
-                      (classoid-cell-typep test condition)
-                      (funcall test condition))
-              (funcall (cdr handler) condition))))))))
+    (flet ((dispatch (cluster #+sb-effects parent)
+             (dolist (handler cluster)
+               (let ((test (car (truly-the cons handler))))
+                 (when (if (%instancep test) ; a condition classoid cell
+                           (classoid-cell-typep test condition)
+                           (funcall test condition))
+                   #+sb-effects
+                   (if parent
+                       (sb-effects::call-parent-function
+                        (car parent) (cdr handler) (list condition))
+                       (funcall (cdr handler) condition))
+                   #-sb-effects
+                   (funcall (cdr handler) condition))))))
+      ;; Specialize the local loop so it needs neither a call per cluster
+      ;; nor a parent check on each matching handler.
+      #+sb-effects (declare (inline dispatch))
+      ;; Mask the entire cluster during both the type test and the handler.
+      (do ((cluster (pop handler-clusters) (pop handler-clusters)))
+          ((null cluster))
+        (let ((*handler-clusters* handler-clusters))
+          (dispatch cluster #+sb-effects nil)))
+      #+sb-effects
+      (loop for parents on *effect-handler-parents*
+            for parent = (car parents) do
+        (loop for clusters on (cdr parent) do
+          ;; A nested SIGNAL must start at the next cluster and still
+          ;; know which stack owns any HANDLER-CASE it selects.
+          (let ((*handler-clusters* nil)
+                (*effect-handler-parents*
+                  (cons (cons (car parent) (cdr clusters)) (cdr parents))))
+            (declare (dynamic-extent *effect-handler-parents*))
+            (dispatch (car clusters) parent)))))))
 
 ;;;; working with *CURRENT-ERROR-DEPTH* and *MAXIMUM-ERROR-DEPTH*
 

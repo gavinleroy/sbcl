@@ -1,5 +1,33 @@
 #-sb-thread (invoke-restart 'run-tests::skip-file)
 
+#+(and arm64 darwin gencgc)
+(progn
+  (declaim (notinline make-register-test-state))
+  (defun make-register-test-state ()
+    (let ((root (cons :live :register)))
+      (vector root (make-weak-pointer root) nil)))
+
+  ;; Keep ROOT live across the interrupt without making a call that spills it.
+  (defun hold-register-root (state)
+    (declare (simple-vector state) (optimize speed (debug 0)))
+    (let ((root (svref state 0)))
+      (setf (svref state 0) nil)
+      (loop (sb-thread:barrier (:read))
+            (when (svref state 2) (return)))
+      (test-util:opaque-identity root)
+      nil))
+
+  (with-test (:name :mark-interrupted-register :skipped-on :interpreter)
+    (let* ((state (make-register-test-state))
+           (worker (sb-thread:make-thread (lambda () (hold-register-root state)))))
+      (unwind-protect
+           (progn
+             (assert (sb-ext:wait-for (null (svref state 0)) :timeout 10))
+             (gc :gen (1+ sb-vm:+pseudo-static-generation+))
+             (assert (weak-pointer-value (svref state 1))))
+        (setf (svref state 2) t)
+        (sb-thread:join-thread worker)))))
+
 (with-test (:name (:two-threads-running-gc)
                   )
   (let (a-done b-done)

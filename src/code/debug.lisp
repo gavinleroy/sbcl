@@ -2751,9 +2751,129 @@ Stepping over it instead.~%")
 (!def-debug-command "SLURP" ()
   (loop while (read-char-no-hang *standard-input*)))
 
+;;; Where a suspended computation stopped. The frames are those of
+;;; the stack that performed the operation, then those of each stack
+;;; that was forwarding it, ending with the first frame of the
+;;; computation. Whatever installed the handler is not part of it and
+;;; may have returned long ago.
+#+sb-effects
+(progn
+(defun sb-effects:map-resumption-backtrace (function resumption
+                                            &key (start 0)
+                                                 (count *backtrace-frame-count*))
+  "Call FUNCTION with each frame of the computation that RESUMPTION would
+continue, starting where it performed its operation and ending with its
+first frame. Return the last value of FUNCTION, or NIL if RESUMPTION is
+consumed. Only the owner thread may ask.
+
+The frames are valid only until FUNCTION returns. While it runs, no
+effect operation is allowed, so the computation cannot be resumed or
+cancelled under it. START and COUNT select frames as for MAP-BACKTRACE.
+The frames of the implementation are left out unless
+SB-DEBUG:*SHOW-EFFECT-INTERNAL-FRAMES* is true."
+  (let ((function (%coerce-callable-to-fun function))
+        (tokens (sb-effects::resumption-stack-tokens resumption))
+        (number 0)
+        (result nil))
+    (block walk
+      (let ((sb-thread::*effect-capture-barrier* t))
+        (dolist (token tokens)
+          (sb-di::call-with-suspended-top-frame
+           token
+           (lambda (top)
+             (do ((frame top (sb-di:frame-down frame)))
+                 ((null frame))
+               ;; FRAME-DOWN already leaves out the implementation's
+               ;; frames, but not the one the walk starts from.
+               (unless (and (not *show-effect-internal-frames*)
+                            (sb-di::effect-internal-frame-p frame))
+                 (setf (sb-di:frame-number frame) number)
+                 (when (>= number start)
+                   (when (and count (>= (- number start) count))
+                     (return-from walk))
+                   (setf result (funcall function frame)))
+                 (incf number))))))))
+    result))
+
+(defun sb-effects:list-resumption-backtrace (resumption
+                                             &key (start 0)
+                                                  (count *backtrace-frame-count*)
+                                                  (argument-limit *default-argument-limit*))
+  "Return a list describing where the computation of RESUMPTION is
+suspended, in the format of SB-DEBUG:LIST-BACKTRACE, or NIL if it is
+consumed. See MAP-RESUMPTION-BACKTRACE."
+  (let (rbacktrace)
+    (sb-effects:map-resumption-backtrace
+     (lambda (frame)
+       (push (frame-call-as-list frame argument-limit) rbacktrace))
+     resumption :start start :count count)
+    (nreverse rbacktrace)))
+
+(defun sb-effects:print-resumption-backtrace (resumption
+                                              &key (stream *debug-io*)
+                                                   (start 0)
+                                                   (count *backtrace-frame-count*)
+                                                   (argument-limit *default-argument-limit*))
+  "Print where the computation of RESUMPTION is suspended, in the format
+of SB-DEBUG:PRINT-BACKTRACE. See MAP-RESUMPTION-BACKTRACE."
+  ;; Refuse another thread's resumption before printing anything.
+  (sb-effects::resumption-stack-tokens resumption)
+  (fresh-line stream)
+  (format stream "Backtrace for: ~S~%" resumption)
+  (let ((index start)
+        (printed (neq :consumed (sb-effects:resumption-state resumption))))
+    (sb-effects:map-resumption-backtrace
+     (lambda (frame)
+       (fresh-line stream)
+       (handler-case
+           (write-string
+            (with-output-to-string (buffer)
+              (print-frame-call frame buffer :number index
+                                             :argument-limit argument-limit
+                                             :emergency-best-effort nil))
+            stream)
+         (serious-condition (error)
+           (print-unreadable-object (error stream :type t)
+             (format stream "while printing frame ~S" index))))
+       (incf index))
+     resumption :start start :count count)
+    (unless printed
+      (format stream "The computation is not suspended.~%")))
+  (fresh-line stream)
+  (values))
+) ; end PROGN
+
 ;;; RETURN-FROM-FRAME and RESTART-FRAME
 
 (defun unwind-to-frame-and-call (frame thunk)
+  ;; A frame object outlives its frame. With effect handlers the same
+  ;; address can also come back as part of another call chain, after
+  ;; its computation was suspended and resumed from elsewhere. Unwind
+  ;; only to a frame that the stack still has.
+  #+sb-effects
+  (unless (sb-di::frame-on-call-chain-p frame)
+    (error 'simple-control-error
+           :format-control "~@<Can't unwind to ~S: it is no longer part of ~
+                            the running computation.~:@>"
+           :format-arguments (list frame)))
+  ;; The frame's catch blocks, cleanups and bindings are on another
+  ;; stack's chains. Moving the frame pointer there would run its code
+  ;; on this stack. Unwind each stack above the frame's first, the way
+  ;; a nonlocal exit does, and start again on the stack that owns it.
+  ;; The check above runs again there.
+  #+sb-effects
+  (when (sb-di::frame-on-attached-stack-p frame)
+    ;; The frames that switch stacks return while the stacks above them
+    ;; unwind, so there is nothing left to unwind to.
+    (when (sb-di::effect-internal-frame-p frame)
+      (error 'simple-control-error
+             :format-control "~@<Can't unwind to ~S: it belongs to the ~
+                              effect handler implementation.~:@>"
+             :format-arguments (list frame)))
+    ;; The frame object and THUNK are heap objects, so they survive.
+    (throw sb-effects::*boundary*
+      (list (sb-effects::%block-depth (sap-int (sb-di::frame-pointer frame)))
+            'unwind-to-frame-and-call (list frame thunk))))
   #+unwind-to-frame-and-call-vop
   (flet ((sap-int/fixnum (sap)
            ;; On unithreaded X86 *BINDING-STACK-POINTER* and

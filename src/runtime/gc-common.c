@@ -2412,13 +2412,12 @@ void scrub_control_stacks () {
 
 #if !defined(LISP_FEATURE_X86) && !defined(LISP_FEATURE_X86_64)
 
-void
-scavenge_control_stack(struct thread *th)
+static void
+scavenge_control_stack_range(lispobj *start, lispobj *end)
 {
 #ifndef LISP_FEATURE_MARK_REGION_GC
     if (!compacting_p()) {
-        long nwords = (lispobj*)access_control_stack_pointer(th) - th->control_stack_start;
-        gc_mark_range(th->control_stack_start, nwords);
+        gc_mark_range(start, end - start);
         return;
     }
 #endif
@@ -2435,13 +2434,11 @@ scavenge_control_stack(struct thread *th)
      * the compiler isn't allowed to store unboxed objects on the
      * control stack.  -- AB, 2011-Dec-02 */
 
-    for (object_ptr = th->control_stack_start;
-         object_ptr < access_control_stack_pointer(th);
-         object_ptr++) {
+    for (object_ptr = start; object_ptr < end; object_ptr++) {
         lispobj word = *object_ptr;
         if (word == FORWARDING_HEADER)
             lose("unexpected forwarding pointer in scavenge_control_stack: %p, start=%p, end=%p",
-                 object_ptr, th->control_stack_start, access_control_stack_pointer(th));
+                 object_ptr, start, end);
         else if (is_lisp_pointer(word)) {
 #ifdef LISP_FEATURE_MARK_REGION_GC
           mr_preserve_object(word);
@@ -2459,9 +2456,51 @@ scavenge_control_stack(struct thread *th)
 #endif
         else if (scavtab[header_widetag(word)] == scav_lose) {
             lose("unboxed object in scavenge_control_stack: %p->%"OBJ_FMTX", start=%p, end=%p",
-                 object_ptr, word, th->control_stack_start, access_control_stack_pointer(th));
+                 object_ptr, word, start, end);
         }
     }
+}
+
+#ifdef LISP_FEATURE_SB_EFFECTS
+/* Future frames can expose stale descriptors in any unused stack slot.
+ * Keep the live prefix and guard intact, even when they share a page
+ * with the range being cleared. The GC stops the owner for this pass. */
+static void scrub_inactive_stack(struct stack_segment *seg)
+{
+    char *start = (char*)seg->control_end;
+    char *end = (char*)seg->scrub_end;
+    gc_assert(start <= end);
+#if defined(LISP_FEATURE_DARWIN) && defined(MADV_ZERO)
+    /* Darwin's MADV_ZERO clears resident pages without faulting in the
+     * untouched tail. MADV_FREE and MADV_DONTNEED don't guarantee zeros.
+     * Use the kernel page size, which can differ from BACKEND_PAGE_BYTES. */
+    char *first = PTR_ALIGN_UP(start, os_reported_page_size);
+    char *limit = PTR_ALIGN_DOWN(end, os_reported_page_size);
+    if (first < limit && madvise(first, limit - first, MADV_ZERO) == 0) {
+        memset(start, 0, first - start);
+        memset(limit, 0, end - limit);
+        return;
+    }
+#endif
+    /* Short ranges, older SDKs and kernels that reject this mapping. */
+    memset(start, 0, end - start);
+}
+#endif
+
+void
+scavenge_control_stack(struct thread *th)
+{
+    scavenge_control_stack_range(th->control_stack_start, access_control_stack_pointer(th));
+#ifdef LISP_FEATURE_SB_EFFECTS
+    for_each_inactive_stack(seg, th) {
+        // The unused tail cannot get dirty again until the next exchange.
+        if (seg->scrub_end) {
+            scrub_inactive_stack(seg);
+            seg->scrub_end = NULL;
+        }
+        scavenge_control_stack_range(seg->control_start, seg->control_end);
+    }
+#endif
 }
 #endif /* x86oid targets */
 

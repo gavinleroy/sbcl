@@ -561,6 +561,15 @@
      #+sb-assembling
      (:temp nfp any-reg nfp-offset))
   (inst cbz block (generate-error-code nil 'invalid-unwind-error))
+  ;; A lexical exit may still hold a raw pointer into a parked parent.
+  ;; Reject it before reading the target or running any cleanups.
+  #+sb-effects
+  (let ((bad (generate-error-code nil 'invalid-unwind-error)))
+    (loadw tmp-tn thread-tn thread-control-stack-start-slot)
+    (inst cmp block tmp-tn)
+    (inst b :lo bad)
+    (inst cmp block csp-tn)
+    (inst b :hs bad))
   AGAIN
   (load-tl-symbol-value cur-uwp *current-unwind-protect-block*)
   (loadw ocfp block unwind-block-uwp-slot)

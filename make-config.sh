@@ -693,6 +693,12 @@ case "$sbcl_os" in
         fi
         if [ $sbcl_arch = "arm64" ]; then
             printf ' :darwin-jit :gcc-tls' >> $ltf
+            # Effect handlers need signal-based GENCGC. Disable them
+            # with --without-sb-effects.
+            case "$WITH_FEATURES" in
+                *:mark-region-gc*|*:sb-safepoint*|*:nonstop-foreign-call*) ;;
+                *) printf ' :sb-effects' >> $ltf ;;
+            esac
         fi
         if $android; then
             echo "Android build is unsupported on darwin"

@@ -77,23 +77,24 @@
 (defun map-restarts (function &optional condition (call-test-p t))
   (declare (function function) (dynamic-extent function))
   (let ((stack *restart-test-stack*))
-    (dolist (restart-cluster *restart-clusters*)
-      (dolist (restart restart-cluster)
-        (when (and (or (not condition)
-                       (null (restart-associated-conditions restart))
-                       (memq condition (restart-associated-conditions restart)))
-                   ;; A call to COMPUTE-RESTARTS -- from an error,
-                   ;; from user code, whatever -- inside the test
-                   ;; function would cause infinite recursion here, so
-                   ;; we disable each restart using
-                   ;; *restart-test-stack* for the duration of the
-                   ;; test call.
-                   (not (memq restart stack))
-                   (or (not call-test-p)
-                       (let ((*restart-test-stack* (cons restart stack)))
-                         (declare (dynamic-extent *restart-test-stack*))
-                         (funcall (restart-test-function restart) condition))))
-          (funcall function restart))))))
+    (flet ((scan (clusters)
+             (dolist (cluster clusters)
+               (dolist (restart cluster)
+                 (when (and (or (not condition)
+                                (null (restart-associated-conditions restart))
+                                (memq condition (restart-associated-conditions restart)))
+                            ;; A recursive COMPUTE-RESTARTS from a test
+                            ;; function must not call the same test again.
+                            (not (memq restart stack))
+                            (or (not call-test-p)
+                                (let ((*restart-test-stack* (cons restart stack))
+                                      #+sb-effects (sb-thread::*effect-capture-barrier* t))
+                                  (declare (dynamic-extent *restart-test-stack*))
+                                  (funcall (restart-test-function restart) condition))))
+                   (funcall function restart))))))
+      (scan *restart-clusters*)
+      #+sb-effects
+      (dolist (parent *effect-restart-parents*) (scan (cdr parent))))))
 
 (defun compute-restarts (&optional condition)
   "Return a list of all the currently active restarts ordered from most recently
@@ -154,6 +155,20 @@ with that condition (or with no condition) will be returned."
              :format-control "No restart ~S is active~@[ for ~S~]."
              :format-arguments (list identifier condition))))
 
+(declaim (inline call-restart-function))
+(defun call-restart-function (restart arguments)
+  (let ((function (restart-function restart))
+        ;; A local restart inside a parent handler must mask its transfer
+        ;; function without lifting the capture barrier.
+        #+sb-effects (sb-thread::*effect-capture-barrier*
+                      (not (null sb-thread::*effect-capture-barrier*))))
+    #+sb-effects
+    (dolist (parent *effect-restart-parents*)
+      (when (loop for cluster in (cdr parent) thereis (memq restart cluster))
+        (return-from call-restart-function
+          (sb-effects::call-parent-function (car parent) function arguments))))
+    (apply function arguments)))
+
 (defun invoke-restart (restart &rest values)
   "Call the function associated with the given restart, passing any given
    arguments. If the argument restart is not a restart or a currently active
@@ -184,7 +199,7 @@ with that condition (or with no condition) will be returned."
   ;; the invoke.
   (let ((real-restart (find-restart-or-control-error
                        restart nil (symbolp restart))))
-    (apply (restart-function real-restart) values)))
+    (call-restart-function real-restart values)))
 
 (defun interactive-restart-arguments (real-restart)
   (let ((interactive-function (restart-interactive-function real-restart)))
@@ -201,7 +216,7 @@ with that condition (or with no condition) will be returned."
   (let* ((real-restart (find-restart-or-control-error
                         restart nil (symbolp restart)))
          (args (interactive-restart-arguments real-restart)))
-    (apply (restart-function real-restart) args)))
+    (call-restart-function real-restart args)))
 
 ;;; To reduce expansion size of RESTART-CASE
 (defun with-simple-condition-restarts (function cerror-arg datum &rest arguments)

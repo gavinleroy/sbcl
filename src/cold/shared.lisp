@@ -429,6 +429,10 @@
          ("(and mark-region-gc (not (or x86-64 arm64)))"
           "mark-region is not supported on selected architecture")
          ("(and mark-region-gc (not sb-thread))" "mark-region requires threads")
+         ("(and sb-effects (not (and arm64 darwin sb-thread gencgc)))"
+          ":SB-EFFECTS requires threaded ARM64 Darwin with GENCGC")
+         ("(and sb-effects (or sb-safepoint nonstop-foreign-call))"
+          ":SB-EFFECTS requires signal-based GC stops at foreign calls")
          ("(and (not sb-thread) (or arm64 ppc64))"
           "The selected architecture requires :SB-THREAD")
          ("(and gencgc cheneygc)"

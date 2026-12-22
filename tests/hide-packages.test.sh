@@ -51,7 +51,7 @@ run_sbcl <<EOF
   ;; they end up in the *SOURCE-INFO* for this file, which is pinned while
   ;; loading the file, which would enliven the symbols.
   $CLOBBER_INTERNAL_FEATURES
-  (dolist (x '("EVAL" "THREAD" "UNICODE"))
+  (dolist (x '("EFFECTS" "EVAL" "THREAD" "UNICODE"))
     (let ((sym (find-symbol (concatenate 'string '(#\S #\B #\-) x) "KEYWORD")))
       (when sym
         (setf *features* (delete sym *features*))
@@ -105,7 +105,7 @@ run_sbcl <<\EOF
 (defun points-to-symbol-ok (this that)
   (explain
   (or (eq this that) ; symbol-value
-      ;; :SB-THREAD, :SB-UNICODE, :SB-EVAL are pointed to by the
+      ;; :SB-EFFECTS, :SB-THREAD, :SB-UNICODE, :SB-EVAL are pointed to by the
       ;; keyword package
       (and (eq this (sb-impl::symtbl-cells
                      (sb-impl::package-external-symbols
@@ -134,12 +134,12 @@ run_sbcl <<\EOF
                  (not (points-to-string-ok object pointee))))
     (push (make-weak-pointer object) *wps*)))
 
-(sb-int:dx-let ((undesired-symbols (make-array 4)) ; overestimate
+(sb-int:dx-let ((undesired-symbols (make-array 5)) ; overestimate
 		(undesired-strings (make-array 100)) ; overestimate
 		(hashes (make-array 100)))
   ;; Compute symbols we don't want to see
   (let ((i -1))
-    (dolist (tail '("EVAL" "THREAD" "UNICODE"))
+    (dolist (tail '("EFFECTS" "EVAL" "THREAD" "UNICODE"))
       (let ((list (find-all-symbols
 		   (concatenate 'string "SB-" tail))))
 	(dolist (symbol list)

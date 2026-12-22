@@ -48,7 +48,21 @@
              (dolist (,restart ,restarts)
                (push ,condition-form
                      (restart-associated-conditions ,restart)))
-             ,@body)
+             ;; An association mutates the restart object. Do not let
+             ;; a child park that mutation on a parent's restart.
+             #-sb-effects (progn ,@body)
+             #+sb-effects
+             (let ((sb-thread::*effect-capture-barrier*
+                     ;; A cleanup's barrier is weaker than this one.
+                     (or (let ((barrier sb-thread::*effect-capture-barrier*))
+                           (and (or (eq barrier t) (functionp barrier)) barrier))
+                         (and *effect-restart-parents*
+                              (dolist (,restart ,restarts)
+                                (unless (loop for cluster in *restart-clusters*
+                                              thereis (memq ,restart cluster))
+                                  (return t))))
+                         sb-thread::*effect-capture-barrier*)))
+               ,@body))
          (dolist (,restart ,restarts)
            (pop (restart-associated-conditions ,restart)))))))
 
@@ -175,7 +189,10 @@
                                    '(temp))
                                   (t
                                    '(&rest temp)))
-                     ,@(when lambda-list `((setq ,temp-var temp)))
+                   #+sb-effects
+                   (let ((transfer sb-thread::*effect-capture-barrier*))
+                     (when (functionp transfer) (funcall transfer)))
+                   ,@(when lambda-list `((setq ,temp-var temp)))
                      (locally (declare (optimize (safety 0)))
                        (go ,tag)))
                    ,@keywords)))

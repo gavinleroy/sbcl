@@ -565,6 +565,75 @@
          (or (not aligned) (zerop (logand (sap-int x)
                                           (1- (ash 1 word-shift))))))))
 
+;;; A handled computation runs on a stack of its own, and its call chain
+;;; ends where that stack begins. The runtime knows which frame resumed
+;;; it. These see only the stacks attached beneath the running one. A
+;;; suspended computation is on no call chain.
+#+sb-effects
+(progn
+(sb-alien:define-alien-routine ("stack_segment_frame_live" %attached-frame-live)
+    sb-alien:int
+  (address system-area-pointer))
+(sb-alien:define-alien-routine ("stack_segment_resumer_frame" %resumer-frame)
+    system-area-pointer
+  (address system-area-pointer))
+
+;;; Whether X points into the live frames of a stack that is waiting for
+;;; the running one to return or suspend.
+(defun attached-stack-pointer-valid-p (x)
+  (declare (type system-area-pointer x))
+  (and (zerop (logand (sap-int x) (1- (ash 1 word-shift))))
+       (plusp (%attached-frame-live x))))
+
+;;; FP is a frame pointer on the running stack or on an attached one.
+;;; Return the frame pointer and return PC of the frame that resumed
+;;; that stack, or NIL when FP is on the thread's first stack.
+(defun resumer-frame (fp)
+  (declare (type system-area-pointer fp))
+  (let ((saved (%resumer-frame fp)))
+    (unless (zerop (sap-int saved))
+      (let ((caller (sap-ref-sap saved 0)))
+        ;; Never follow a link that leaves the attached stacks.
+        (when (attached-stack-pointer-valid-p caller)
+          (values caller (sap-ref-sap saved n-word-bytes)))))))
+
+;;; Whether FRAME belongs to a stack other than the running one. Its
+;;; catch blocks, cleanups and bindings are not on the running stack's
+;;; chains, and control cannot simply be moved into it.
+(defun frame-on-attached-stack-p (frame)
+  (attached-stack-pointer-valid-p (frame-pointer frame)))
+
+;;; A suspended computation is walked only on request, for one
+;;; resumption at a time. The live ranges of its stacks, as conses of
+;;; addresses, while SB-EFFECTS:MAP-RESUMPTION-BACKTRACE runs.
+(defvar *suspended-stack-ranges* nil)
+(sb-alien:define-alien-routine ("stack_segment_suspended_frame" %suspended-frame)
+    system-area-pointer
+  (token sb-alien:unsigned-long)
+  (start sb-alien:unsigned-long :out)
+  (end sb-alien:unsigned-long :out))
+
+(defun suspended-stack-pointer-valid-p (x)
+  (declare (type system-area-pointer x))
+  (let ((address (sap-int x)))
+    (and (zerop (logand address (1- (ash 1 word-shift))))
+         (loop for (start . end) in *suspended-stack-ranges*
+               thereis (and (<= start address) (< address end))))))
+
+;;; Call FUNCTION with the innermost frame of the suspended stack that
+;;; TOKEN names, or do nothing if there is no such stack any more. The
+;;; frame and its callers are valid until FUNCTION returns.
+(defun call-with-suspended-top-frame (token function)
+  (multiple-value-bind (saved start end) (%suspended-frame token)
+    (unless (zerop (sap-int saved))
+      (let* ((*suspended-stack-ranges* (acons start end *suspended-stack-ranges*))
+             (caller (sap-ref-sap saved 0)))
+        (when (suspended-stack-pointer-valid-p caller)
+          (let ((frame (compute-calling-frame
+                        caller (sap-ref-sap saved n-word-bytes) nil)))
+            (when frame (funcall function frame))))))))
+) ; end PROGN
+
 (declaim (inline valid-tagged-pointer-p))
 (sb-alien:define-alien-routine ("lisp_valid_tagged_pointer_p" valid-tagged-pointer-p)
     sb-alien:int
@@ -854,33 +923,110 @@
    (compiled-frame-escaped frame))
   new-lra)
 
-;;; Return the frame immediately below FRAME on the stack; or when
-;;; FRAME is the bottom of the stack, return NIL.
+;;; The first frame of a handled computation has no caller on its own
+;;; stack. Continue with the frame that started or resumed it, which is
+;;; where its values will return. Only that entry frame may hop. A chain
+;;; that breaks anywhere else ends the backtrace, as on a single stack.
+#+sb-effects
+(defun resumer-calling-frame (frame debug-fun)
+  (when (and (compiled-debug-fun-p debug-fun)
+             (eq (debug-fun-name debug-fun) 'sb-effects::enter-handler))
+    (multiple-value-bind (caller pc) (resumer-frame (frame-pointer frame))
+      (when caller
+        (compute-calling-frame caller pc frame)))))
+
+#+sb-effects
+(progn
+(defvar sb-debug:*show-effect-internal-frames* nil
+  "When true, call chains include the frames of the effect handler
+implementation: the ones that start, resume and enter a handled
+computation and that run its clauses. They are left out by default, so
+that a computation appears to be called by the function that handles or
+resumes it. The value is consulted when a frame's caller is first
+computed.")
+
+;;; The function a frame's name is scoped in: FOO for (FLET BAR :IN FOO).
+(defun frame-home-name (frame)
+  (let ((debug-fun (frame-debug-fun frame)))
+    (when (compiled-debug-fun-p debug-fun)
+      (let ((name (debug-fun-name debug-fun)))
+        (loop while (consp name)
+              do (setf name (cadr (member :in name))))
+        name))))
+
+;;; Whether FRAME belongs to a function that SB-EFFECTS does not export.
+;;; RESUME, PERFORM and the like stay visible: the user called them.
+(defun effect-internal-frame-p (frame)
+  (let ((name (frame-home-name frame))
+        ;; Not by name: a package can be renamed, and its old name
+        ;; must not stay reachable from here.
+        (package (symbol-package 'sb-effects::enter-handler)))
+    (and name
+         (symbolp name)
+         (eq (symbol-package name) package)
+         (neq (nth-value 1 (find-symbol (symbol-name name) package)) :external))))
+) ; end PROGN
+
+;;; Return the frame that called FRAME; or when FRAME is the first
+;;; frame of the thread, return NIL. With effect handlers the caller
+;;; can be on another stack, and the frames of the implementation are
+;;; left out unless SB-DEBUG:*SHOW-EFFECT-INTERNAL-FRAMES* is true.
 (defun frame-down (frame)
-  (/noshow0 "entering FRAME-DOWN")
-  ;; We have to access the old-fp and return-pc out of frame and pass
-  ;; them to COMPUTE-CALLING-FRAME.
   (let ((down (frame-%down frame)))
     (if (eq down :unparsed)
-        (let ((debug-fun (frame-debug-fun frame)))
-          (/noshow0 "in DOWN :UNPARSED case")
-          (setf (frame-%down frame)
-                (etypecase debug-fun
-                  ((or compiled-debug-fun
-                       #-(or x86 x86-64) bogus-debug-fun)
-                   (compute-calling-frame
-                    (descriptor-sap (frame-saved-cfp frame debug-fun))
-                    (frame-saved-lra frame debug-fun)
-                    frame))
-                  #+(or x86 x86-64)
-                  (bogus-debug-fun
-                   (let ((fp (frame-pointer frame)))
-                     (when (control-stack-pointer-valid-p fp)
-                       (multiple-value-bind (ok ra ofp) (x86-call-context fp)
-                         (if ok
-                             (compute-calling-frame ofp ra frame)
-                             (find-saved-frame-down fp frame)))))))))
+        (setf (frame-%down frame)
+              #-sb-effects (compute-frame-down frame)
+              #+sb-effects
+              (let ((next (compute-frame-down frame)))
+                (unless sb-debug:*show-effect-internal-frames*
+                  (when (and next (effect-internal-frame-p next))
+                    ;; A handler has a few such frames in a row. Stop
+                    ;; skipping if a damaged chain yields nothing else.
+                    (loop repeat 64
+                          do (setf next (compute-frame-down next))
+                          while (and next (effect-internal-frame-p next)))
+                    ;; NEXT was numbered after a frame that is not shown.
+                    (when next
+                      (setf (frame-up next) frame
+                            (frame-number next) (1+ (frame-number frame))))))
+                next))
         down)))
+
+;;; Whether the stack still has FRAME, at the same address and for the
+;;; same function. Walk afresh, since the links recorded in frame
+;;; objects describe the stack as it was.
+#+sb-effects
+(defun frame-on-call-chain-p (frame)
+  (let ((sb-debug:*show-effect-internal-frames* t)
+        (pointer (frame-pointer frame))
+        (debug-fun (frame-debug-fun frame)))
+    (do ((f (top-frame) (frame-down f)))
+        ((null f) nil)
+      (when (and (sap= (frame-pointer f) pointer)
+                 (eq (frame-debug-fun f) debug-fun))
+        (return t)))))
+
+;;; The caller of FRAME as the stack has it, not yet recorded in FRAME.
+(defun compute-frame-down (frame)
+  ;; We have to access the old-fp and return-pc out of frame and pass
+  ;; them to COMPUTE-CALLING-FRAME.
+  (let ((debug-fun (frame-debug-fun frame)))
+    (etypecase debug-fun
+      ((or compiled-debug-fun
+           #-(or x86 x86-64) bogus-debug-fun)
+       (or (compute-calling-frame
+            (descriptor-sap (frame-saved-cfp frame debug-fun))
+            (frame-saved-lra frame debug-fun)
+            frame)
+           #+sb-effects (resumer-calling-frame frame debug-fun)))
+      #+(or x86 x86-64)
+      (bogus-debug-fun
+       (let ((fp (frame-pointer frame)))
+         (when (control-stack-pointer-valid-p fp)
+           (multiple-value-bind (ok ra ofp) (x86-call-context fp)
+             (if ok
+                 (compute-calling-frame ofp ra frame)
+                 (find-saved-frame-down fp frame)))))))))
 
 (defun foreign-function-backtrace-name (sap)
   (let ((name (sap-foreign-symbol sap)))
@@ -954,7 +1100,10 @@
 
 (defun compute-calling-frame (caller ra up-frame &optional savedp)
   (declare (type system-area-pointer caller ra))
-  (when (control-stack-pointer-valid-p caller)
+  (when (or (control-stack-pointer-valid-p caller)
+            #+sb-effects (attached-stack-pointer-valid-p caller)
+            #+sb-effects (and *suspended-stack-ranges*
+                              (suspended-stack-pointer-valid-p caller)))
     ;; First check for an escaped frame.
     (multiple-value-bind (code pc-offset escaped off-stack assembly-routine-p)
         (find-escaped-frame caller)

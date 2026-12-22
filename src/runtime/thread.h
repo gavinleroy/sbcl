@@ -27,6 +27,15 @@
 #include "genesis/symbol.h"
 #include "genesis/static-symbols.h"
 #include "genesis/thread.h"
+#ifdef LISP_FEATURE_SB_EFFECTS
+#include "genesis/stack-segment.h"
+// The list is stable while the world is stopped. The active stack is separate.
+#define for_each_inactive_stack(seg, th) \
+    for (struct stack_segment *seg = (th)->inactive_stacks; seg; seg = seg->next)
+struct thread;
+extern lispobj *stack_segment_next_resumer(struct thread *th, void **cursor,
+                                           uword_t *start, uword_t *end);
+#endif
 #include "genesis/vector.h"
 #include "interrupt.h"
 #include "gc-typedefs.h" // for page_index_t

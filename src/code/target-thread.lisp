@@ -2180,6 +2180,11 @@ session."
                                     (sb-impl::call-exit-hooks))))))
                        #+sb-safepoint (sb-kernel::gc-safepoint)
                        (setf (thread-result *current-thread*) list)))
+                ;; Lisp and GC are still available. Never leave cleanup
+                ;; to a finalizer or to the thread-structure recycler.
+                #+sb-effects
+                (when sb-effects::*parked-resumptions*
+                  (sb-effects::drain-resumptions))
                 ;; we're going down, can't handle interrupts
                 ;; sanely anymore. gc remains enabled.
                 (with-alien ((%block (function int system-area-pointer)
@@ -2610,6 +2615,9 @@ assume that unknown code can safely be terminated using TERMINATE-THREAD."
 
 (setf (documentation 'thread-yield 'function)
       "Yield the processor to other threads.")
+
+#+sb-effects
+(defvar *stack-segment-mode* nil)
 
 ;;; internal use only.  If you think you need to use these, either you
 ;;; are an SBCL developer, are doing something that you should discuss

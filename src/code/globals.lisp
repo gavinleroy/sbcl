@@ -87,6 +87,26 @@
 ;;; a list of handlers maintained by HANDLER-BIND
 (define-thread-local *handler-clusters* sb-kernel::**initial-handler-clusters**)
 
+#+sb-effects
+(progn
+  (define-thread-local sb-effects::*parked-resumptions* nil)
+  ;; Read by the cleanup of every nonlocal exit, from cold init on.
+  (define-thread-local sb-effects::*boundary* nil)
+  (define-thread-local sb-effects::*cached-clause-table* nil)
+  (declaim (ftype function sb-effects::drain-resumptions sb-effects::relay-exit
+                          sb-effects::cleanup-barrier))
+  ;; NIL permits capture. T blocks it. A parent case transfer function
+  ;; also blocks capture, and tells a generated case exit to unwind first.
+  ;; A boundary or :ROOT, in the cleanup of a nonlocal exit, blocks only
+  ;; suspending the stack that is unwinding.
+  ;; Local dispatch binds T, masking any enclosing parent's transfer.
+  (define-thread-local sb-thread::*effect-capture-barrier* nil)
+  ;; Each driver lends its local clusters to the child only during the
+  ;; native call. Handler masking must leave restart lookup unaffected.
+  (defvar sb-kernel::*effect-handler-parents* nil)
+  (defvar sb-kernel::*effect-restart-parents* nil)
+  (declaim (ftype function sb-effects::call-parent-function)))
+
 (define-thread-local *compile-file-pathname* nil)
 (define-thread-local *compile-file-truename* nil)
 (define-thread-local *load-pathname* nil)

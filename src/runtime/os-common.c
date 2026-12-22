@@ -406,6 +406,13 @@ bool is_in_stack_space(lispobj ptr)
             (th->control_stack_end >= (lispobj *)ptr)) {
             return 1;
         }
+#ifdef LISP_FEATURE_SB_EFFECTS
+        // Heap verification runs with all threads stopped. Stack-allocated
+        // values on a suspended caller are still valid on the child.
+        for_each_inactive_stack(seg, th)
+            if (seg->control_start <= (lispobj*)ptr && (lispobj*)ptr < seg->control_end)
+                return 1;
+#endif
     }
     return 0;
 }

@@ -541,3 +541,20 @@
             :skipped-on (:not (:and (:or :linux :darwin) :sb-thread)))
   (assert (plusp (sb-thread::thread-sum-stw-pause sb-thread:*current-thread*)))
   (assert (plusp (sb-thread::thread-gc-virtual-time sb-thread:*current-thread*))))
+
+;;; A return address can be the sole live reference to the calling code.
+;;; Mark-only GC must retain it even though no pin is needed for relocation.
+#+(and arm64 darwin gencgc)
+(progn
+  (defvar *return-pc-caller*)
+  (defun collect-under-caller ()
+    (setq *return-pc-caller* nil)
+    (sb-sys:scrub-control-stack)
+    (gc :gen (1+ sb-vm:+pseudo-static-generation+))
+    41)
+
+  (with-test (:name :mark-live-return-pc)
+    (let* ((*return-pc-caller* (compile nil '(lambda () (1+ (collect-under-caller)))))
+           (weak (make-weak-pointer *return-pc-caller*)))
+      (assert (= 42 (funcall *return-pc-caller*)))
+      (assert (weak-pointer-value weak)))))

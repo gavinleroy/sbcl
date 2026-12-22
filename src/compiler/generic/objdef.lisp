@@ -316,6 +316,20 @@ during backtrace.
   value
   symbol) ;; on sb-thread, this is actually a tls-index
 
+;;; The owner publishes only fully initialized, disjoint live ranges.
+;;; The descriptor and both half-open ranges are outside the moving heap.
+;;; A saved PC belongs in a frame on the segment's null-terminated CFP chain.
+#+sb-effects
+(define-primitive-object (stack-segment)
+  (next :c-type "struct stack_segment *")
+  (control-start :c-type "lispobj *")
+  (control-end :c-type "lispobj *")
+  ;; First guard address, cleared after the first GC while parked.
+  (scrub-end :c-type "lispobj *")
+  (cfp :c-type "lispobj *")
+  (binding-start :c-type "lispobj *")
+  (binding-end :c-type "lispobj *"))
+
 (define-primitive-object (unwind-block)
   (uwp :c-type "struct unwind_block *")
   (cfp :c-type "lispobj *")
@@ -599,6 +613,13 @@ during backtrace.
   (slow-path-allocs)
   (et-find-freeish-page)
   (et-bzeroing)
+  #+sb-effects
+  (inactive-stacks :c-type "struct stack_segment *" :pointer t)
+  #+sb-effects
+  (stack-bridges :c-type "struct stack_bridge *" :pointer t)
+  ;; One empty guarded mapping, never a member of either list above.
+  #+sb-effects
+  (cached-stack :c-type "struct stack_bridge *" :pointer t)
   #+tls-based-mv-return ; An array of lispobj for multiple values
   ;; HACK - SB-VM::REGISTER-ARG-COUNT is not defined yet (it's in the "vm" file
   ;; but it could maybe be moved to the "parms" file). So our choices are to

@@ -86,3 +86,74 @@
                                             sb-vm:widetag-mask)
                                     sb-vm:simple-vector-widetag))
                      2)))))))
+
+;;; Keep generation 0 from promoting, as above. A raw slot and a reference
+;;; put these instances on SMALL_MIXED pages when they are copied.
+#+gencgc
+(progn
+  (defstruct mixed-card-object
+    value
+    (raw 0 :type sb-vm:word))
+
+  (defun mixed-card-pair ()
+    ;; Copy enough objects to fill a page. Choose the first object on a
+    ;; fresh page and another one at least a full card beyond it.
+    (let ((v (make-array (/ sb-vm:gencgc-page-bytes sb-vm:n-word-bytes))))
+      (dotimes (i (length v))
+        (setf (svref v i) (make-mixed-card-object)))
+      (gc :gen 1)
+      (sb-sys:without-gcing
+        (loop with first and base
+              for x across v
+              for addr = (sb-kernel:get-lisp-obj-address x)
+              for offset = (mod addr sb-vm:gencgc-page-bytes)
+              when (<= offset sb-vm:lowtag-mask)
+                do (setf first x base (- addr offset))
+              when (and first (= base (- addr offset))
+                        (>= offset (* 2 sb-vm:gencgc-card-bytes)))
+                do (return-from mixed-card-pair (values first x)))))
+    (error "Could not find two small mixed objects on separate cards of a page"))
+
+  ;; A variable store always emits the write barrier, even for NIL.
+  (defun store-card-value (x value)
+    (setf (mixed-card-object-value x) value))
+
+  (defun check-mixed-card-marks (x y)
+    (store-card-value x nil)
+    (store-card-value y (list 42))
+    ;; A raw slot can look just like a pointer. Only VALUE may be fixed up.
+    (setf (mixed-card-object-raw y)
+          (sb-kernel:get-lisp-obj-address (mixed-card-object-value y)))
+    (assert (not (sb-kernel:page-protected-p x)))
+    (assert (not (sb-kernel:page-protected-p y)))
+    (let ((old-address (mixed-card-object-raw y)))
+      (gc)
+      (assert (= old-address (mixed-card-object-raw y))))
+    (assert (sb-kernel:page-protected-p x))
+    (assert (not (sb-kernel:page-protected-p y)))
+    ;; Only the later card should be visited this time.
+    (gc)
+    (assert (equal (mixed-card-object-value y) '(42)))
+    #+arm64
+    (assert (/= (mixed-card-object-raw y)
+                (sb-kernel:get-lisp-obj-address (mixed-card-object-value y))))
+    (setf (mixed-card-object-raw y) 0)
+    (store-card-value y nil)
+    (gc)
+    (assert (sb-kernel:page-protected-p y)))
+
+  (when (>= sb-vm:gencgc-page-bytes (* 3 sb-vm:gencgc-card-bytes))
+    (with-test (:name :independent-small-mixed-card-marks
+                :skipped-on (or :gc-stress (not :soft-card-marks)))
+      (multiple-value-bind (x y) (mixed-card-pair)
+        (sb-sys:with-pinned-objects (x y)
+          (check-mixed-card-marks x y))))
+
+    (with-test (:name :small-mixed-pinned-fillers
+                :skipped-on (or :gc-stress (not :soft-card-marks)))
+      (multiple-value-bind (x y) (mixed-card-pair)
+        ;; Leave a hole spanning card boundaries between the pinned objects.
+        ;; Both card walks must still end exactly at their respective limits.
+        (sb-sys:with-pinned-objects (x y)
+          (gc :gen 2)
+          (check-mixed-card-marks x y))))))

@@ -161,6 +161,7 @@
     ;; previous signal handler when the next signal is delivered
     ;; provided there is no WITH-INTERRUPTS.
     (let ((*unblock-deferrables-on-enabling-interrupts-p* t)
+          #+sb-effects (sb-thread::*effect-capture-barrier* t)
           (sb-debug:*stack-top-hint* (or sb-debug:*stack-top-hint* 'invoke-interruption)))
       (sb-vm:without-arena
         (with-interrupt-bindings (:asynchronous)

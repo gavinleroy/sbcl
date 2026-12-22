@@ -40,6 +40,9 @@
 #include "genesis/symbol.h"
 #include "genesis/instance.h"
 #include "genesis/vector.h"
+#ifdef LISP_FEATURE_SB_EFFECTS
+#include "genesis/unwind-block.h"
+#endif
 #include "interr.h"             /* for lose() */
 #include "gc-assert.h"
 #include "gc.h"
@@ -238,6 +241,9 @@ void asan_lisp_thread_cleanup() {
 
 #ifdef LISP_FEATURE_SB_THREAD
 static void unregister_thread(struct thread *, init_thread_data *);
+#ifdef LISP_FEATURE_SB_EFFECTS
+static void free_cached_stack(struct thread *);
+#endif
 #else
 #define unregister_thread(dummy1,dummy2)
 #endif
@@ -476,6 +482,10 @@ unregister_thread(struct thread *th,
                   init_thread_data __attribute__((unused)) *scribble)
 {
     block_blockable_signals(0);
+#ifdef LISP_FEATURE_SB_EFFECTS
+    // Also covers foreign threads whose thread struct can be recycled.
+    free_cached_stack(th);
+#endif
 #ifdef LISP_FEATURE_PERMGEN
     lispobj my_remset = th->remset;
     if (my_remset) {
@@ -680,6 +690,508 @@ extern void* funcall1_switching_stack(void*, void *(*fun)(void *));
 void* new_thread_trampoline_switch_stack(void* th) {
     return funcall1_switching_stack(th, new_thread_trampoline);
 }
+
+#ifdef LISP_FEATURE_SB_EFFECTS
+/* The bridge outlives individual calls of the Lisp driver. Exactly one
+ * side is parked in the GC list. The other uses the thread's normal roots.
+ * Native addresses stay private to the owning thread. */
+struct stack_bridge {
+    struct stack_segment parked;
+    // NEWER and ROOT_NEWER are back links, so that a thread with many
+    // parked stacks can unlink one without visiting the others.
+    struct stack_bridge *previous, *newer, *owner;
+    struct stack_segment *root_newer;
+    lispobj *control_limit, *alien_start, *alien_pointer;
+    lispobj catches, cleanups, entry, pins;
+    void *sp;
+    sigset_t mask;
+    char *memory;
+    size_t size;
+    uword_t token;
+    bool suspended, cacheable;
+    // In the cache: how many mappings this one and its PREVIOUS chain hold.
+    int cached;
+    enum { STACK_RUNNING, STACK_RETURNING } state;
+};
+
+extern void switch_effect_stack(void **save_sp, void *new_sp, void (*start)(void));
+
+/* The bridges that are not suspended come first, most recently attached
+ * first. They form the chain of attached stacks. Suspended ones follow. */
+static struct stack_bridge *active_bridge(struct thread *th)
+{
+    struct stack_bridge *b = th->stack_bridges;
+    return b && !b->suspended ? b : NULL;
+}
+
+static void unlink_bridge(struct thread *th, struct stack_bridge *b)
+{
+    if (b->newer) b->newer->previous = b->previous;
+    else th->stack_bridges = b->previous;
+    if (b->previous) b->previous->newer = b->newer;
+    b->previous = b->newer = NULL;
+}
+
+static void link_bridge_after(struct thread *th, struct stack_bridge *after,
+                              struct stack_bridge *b)
+{
+    b->newer = after;
+    b->previous = after ? after->previous : th->stack_bridges;
+    if (b->previous) b->previous->newer = b;
+    if (after) after->previous = b;
+    else th->stack_bridges = b;
+}
+
+/* The running stack is the first bridge. Once suspended it goes behind
+ * the stacks that stay attached, which are as many as handlers nest. */
+static void demote_bridge(struct thread *th, struct stack_bridge *b)
+{
+    unlink_bridge(th, b);
+    struct stack_bridge *last = NULL, *p = th->stack_bridges;
+    while (p && !p->suspended) { last = p; p = p->previous; }
+    link_bridge_after(th, last, b);
+}
+
+static bool stack_guards_up(struct thread *th)
+{
+    return th->state_word.control_stack_guard_page_protected &&
+        th->state_word.binding_stack_guard_page_protected &&
+        th->state_word.alien_stack_guard_page_protected;
+}
+
+/* A scheduler finishes and starts tasks in bursts. Keep that many
+ * mappings, which hold no memory once reset. */
+#define STACK_CACHE_LIMIT 32
+
+static void free_cached_stack(struct thread *th)
+{
+    struct stack_bridge *b = th->cached_stack;
+    th->cached_stack = NULL;
+    while (b) {
+        struct stack_bridge *next = b->previous;
+        os_deallocate(b->memory, b->size);
+        b = next;
+    }
+}
+
+/* Called on the parent stack with GC excluded, after unlinking the
+ * finished child. The guard pages stay in place. Reset every writable
+ * page, including holes above the last CSP and the native register saves.
+ * A failed or partial reset must never become a cache hit. */
+static bool cache_stack(struct thread *th, struct stack_bridge *b)
+{
+#if defined(LISP_FEATURE_DARWIN) && defined(MADV_ZERO)
+    struct stack_bridge *head = th->cached_stack;
+    int cached = head ? head->cached : 0;
+    if (cached >= STACK_CACHE_LIMIT || (head && head->size != b->size) || !b->cacheable)
+        return false;
+    char *memory = b->memory;
+    char *bindings = (char*)b->parked.binding_start;
+    struct thread child = {
+        .control_stack_end = b->control_limit,
+        .binding_stack_start = b->parked.binding_start,
+        .alien_stack_start = b->alien_start
+    };
+    struct thread *layout = &child;
+    char *native = (char*)ALIEN_STACK_RETURN_GUARD_PAGE(layout);
+    if (madvise(memory, (char*)CONTROL_STACK_GUARD_PAGE(layout) - memory, MADV_ZERO) ||
+        madvise(bindings, (char*)BINDING_STACK_GUARD_PAGE(layout) - bindings, MADV_ZERO) ||
+        madvise(native, (char*)b - native, MADV_ZERO))
+        return false;
+
+    // Do not keep any root, owner, list link, saved SP or token.
+    *b = (struct stack_bridge){ .memory = memory, .size = b->size,
+                                .previous = head, .cached = cached + 1 };
+    th->cached_stack = b;
+    return true;
+#else
+    return false;
+#endif
+}
+
+/* A binding normally contains the shadowed TLS value. On a suspended
+ * child it contains the child's value instead. Repeated bindings of the
+ * same symbol require opposite traversal orders on detach and attach. */
+static void exchange_binding(struct thread *th, struct binding *binding)
+{
+    lispobj index = binding->symbol;
+    if (index && index != UNBOUND_MARKER_WIDETAG) {
+        lispobj *cell = (lispobj*)((char*)th + index);
+        lispobj value = *cell;
+        *cell = binding->value;
+        binding->value = value;
+    }
+}
+
+/* emit-c-call has spilled live descriptors and pushed [CFP, return PC].
+ * No allocation, signal delivery or Lisp calls during the exchange. */
+static void exchange_stacks(struct thread *th, struct stack_bridge *b,
+                            bool entering, void (*start)(void))
+{
+    struct stack_segment *s = &b->parked;
+    if (entering) {
+        b->pins = read_TLS(PINNED_OBJECTS, th);
+        for (struct binding *p = (void*)s->binding_start; p < (struct binding*)s->binding_end; ++p)
+            exchange_binding(th, p);
+    } else {
+        // Neither the entry nor the driver's dynamic pin list is a root
+        // after this call returns. Never retain them across a handoff.
+        b->pins = b->entry = 0;
+        struct binding *p = (void*)th->binding_stack_pointer;
+        while (p > (struct binding*)th->binding_stack_start)
+            exchange_binding(th, --p);
+    }
+    // A terminal stack will never expose another frame. Its unused tail
+    // may even contain a protected return guard after a handled overflow.
+    s->scrub_end = b->state == STACK_RUNNING ? (lispobj*)CONTROL_STACK_GUARD_PAGE(th) : NULL;
+#define SWAP(a,b) do { __typeof__(a) tmp = (a); (a) = (b); (b) = tmp; } while (0)
+    SWAP(th->control_stack_start, s->control_start);
+    SWAP(th->control_stack_pointer, s->control_end);
+    SWAP(th->control_frame_pointer, s->cfp);
+    SWAP(th->binding_stack_start, s->binding_start);
+    SWAP(th->binding_stack_pointer, s->binding_end);
+    SWAP(th->control_stack_end, b->control_limit);
+    SWAP(th->alien_stack_start, b->alien_start);
+    SWAP(th->alien_stack_pointer, b->alien_pointer);
+    SWAP(th->current_catch_block, b->catches);
+    SWAP(th->current_unwind_protect_block, b->cleanups);
+#undef SWAP
+    b->suspended = !entering;
+    if (!entering) demote_bridge(th, b);
+    switch_effect_stack(&b->sp, b->sp, start);
+}
+
+static void run_on_child_stack(void)
+{
+    struct thread *th = get_sb_vm_thread();
+    struct stack_bridge *b = active_bridge(th);
+    thread_sigmask(SIG_SETMASK, &b->mask, NULL);
+    // ENTER-HANDLER builds the boundary in its frame. Even a normal
+    // return must use return_stack_segment to preserve that frame.
+    funcall0(b->entry);
+    lose("Effect entry returned without a terminal stack transfer");
+}
+
+/* A bridge address can immediately reappear on the same or another
+ * thread. Issue a fresh capability for every suspension, even when
+ * resuspending the very same computation. Zero means transfer refused. */
+static uword_t last_stack_token = 1;
+
+/* Only the parent can retire a mapping, with GC and interrupts excluded. */
+static void retire_stack(struct thread *th, struct stack_bridge *b)
+{
+    // A clause can run another handler and resume its older sibling.
+    // Keep every other parked stack linked until its own completion.
+    unlink_bridge(th, b);
+    // Each root is the first member of its bridge.
+    struct stack_segment *next = b->parked.next;
+    if (b->root_newer) b->root_newer->next = next;
+    else th->inactive_stacks = next;
+    if (next) ((struct stack_bridge*)next)->root_newer = b->root_newer;
+    if (!cache_stack(th, b)) os_deallocate(b->memory, b->size);
+}
+
+static uword_t drive_stack(struct thread *th, struct stack_bridge *b, void (*start)(void))
+{
+    exchange_stacks(th, b, true, start);
+    sigset_t mask = b->mask;
+    if (b->state != STACK_RUNNING) {
+        // Restore the parent's guard state before it can run, even when
+        // the child must remain a root until its results are copied.
+        b->cacheable = stack_guards_up(th);
+        th->state_word.control_stack_guard_page_protected = 1;
+        th->state_word.binding_stack_guard_page_protected = 1;
+        th->state_word.alien_stack_guard_page_protected = 1;
+    }
+    uword_t token = __atomic_add_fetch(&last_stack_token, 1, __ATOMIC_RELAXED);
+    if (token <= 1) lose("Exhausted effect stack tokens");
+    b->token = token;
+    thread_sigmask(SIG_SETMASK, &mask, NULL);
+    return token;
+}
+
+/* The entry thunk has unwound all its dynamic bindings. Leave its boundary
+ * and boxed return values on the GC root list until the driver is done.
+ * This terminal transfer can only be released, never resumed or parked. */
+void return_stack_segment(void)
+{
+    struct thread *th = get_sb_vm_thread();
+    struct stack_bridge *b = active_bridge(th);
+    gc_assert(b && th->binding_stack_pointer == th->binding_stack_start);
+    block_blockable_signals(&b->mask);
+    b->state = STACK_RETURNING;
+    exchange_stacks(th, b, false, NULL);
+    lose("Returned to a completed effect stack");
+}
+
+int release_stack_segment(uword_t token)
+{
+    struct thread *th = get_sb_vm_thread();
+    // Unlike a stack exchange, this changes no active frame, register or
+    // TLS binding. WITHOUT-GCING excludes the collector and interrupts
+    // while we unlink and clear the completed mapping.
+    if (read_TLS(GC_INHIBIT, th) == NIL || read_TLS(INTERRUPTS_ENABLED, th) != NIL)
+        return 0;
+    struct stack_bridge *b = th->stack_bridges;
+    while (b && b->token != token) b = b->previous;
+    if (!b || !b->suspended || b->state != STACK_RETURNING) return 0;
+    retire_stack(th, b);
+    return 1;
+}
+
+static bool transfer_allowed(struct thread *th)
+{
+    return stack_guards_up(th) && !get_pseudo_atomic_atomic(th)
+        && !read_TLS(FREE_INTERRUPT_CONTEXT_INDEX, th)
+        && read_TLS(GC_INHIBIT, th) == NIL && !th->arena;
+}
+
+/* Ask whether a suspended stack can outlive its driver, and detach it
+ * from the stack that created it. Return its bridge for a later
+ * resume_parked_stack_segment, or zero. A parked stack is reachable only from
+ * its handle, so its creator can finish first. Any stacks suspended
+ * beneath it stay linked to it. Nothing here looks for references to
+ * the driver's stack. A computation that has
+ * been resumed leaves stale words in its frames, such as the address of
+ * a reply, so a scan would refuse valid handoffs. As for any object with
+ * dynamic extent, such a reference is the program's responsibility. */
+uword_t stack_segment_can_park(uword_t token)
+{
+    struct thread *th = get_sb_vm_thread();
+    // A driver that is itself a child inherits the pins of its resumer.
+    struct stack_bridge *driver = active_bridge(th);
+    if (!transfer_allowed(th) ||
+        read_TLS(PINNED_OBJECTS, th) != (driver ? driver->pins : NIL))
+        return 0;
+    struct stack_bridge *b = th->stack_bridges;
+    while (b && b->token != token) b = b->previous;
+    if (!b || !b->suspended || b->state != STACK_RUNNING) return 0;
+    b->owner = NULL;
+    return (uword_t)b;
+}
+
+/* The driver that created a suspended stack is leaving, and a driver on
+ * another suspended stack takes the stack over. Nothing ties it to the
+ * creator's stack from here on, as after stack_segment_can_park. */
+int stack_segment_disown(uword_t token)
+{
+    struct thread *th = get_sb_vm_thread();
+    for (struct stack_bridge *b = th->stack_bridges; b; b = b->previous)
+        if (b->token == token) {
+            b->owner = NULL;
+            return 1;
+        }
+    return 0;
+}
+
+/* The bridges that are not suspended form the chain of attached stacks,
+ * innermost first. Each one holds the saved state of the stack that
+ * resumed it. Report how many drivers lie between the running stack and
+ * the one owning a nonlocal exit target, or -1 when no attached stack
+ * does. The target of a parked stack is unreachable from here. */
+int stack_segment_catch_depth(lispobj tag)
+{
+    struct thread *th = get_sb_vm_thread();
+    int depth = 0;
+    for (struct stack_bridge *b = th->stack_bridges; b; b = b->previous) {
+        if (b->suspended) continue;
+        for (struct catch_block *c = (void*)b->catches; c; c = c->previous_catch)
+            if (c->tag == tag) return depth;
+        ++depth;
+    }
+    return -1;
+}
+
+int stack_segment_block_depth(lispobj *block)
+{
+    struct thread *th = get_sb_vm_thread();
+    int depth = 0;
+    for (struct stack_bridge *b = th->stack_bridges; b; b = b->previous) {
+        if (b->suspended) continue;
+        if (b->parked.control_start <= block && block < b->parked.control_end)
+            return depth;
+        ++depth;
+    }
+    return -1;
+}
+
+/* The debugger follows a call chain from a child stack into the stack
+ * that resumed it. Both queries below see only attached stacks, which
+ * cannot go away while a frame above them runs. Only the owning thread
+ * may ask. */
+static struct stack_bridge *next_attached(struct stack_bridge *b)
+{
+    b = b->previous;
+    return b && !b->suspended ? b : NULL;
+}
+
+/* Whether ADDRESS lies in the live part of a stack that waits for the
+ * running one. The running stack is the caller's to check. */
+int stack_segment_frame_live(lispobj *address)
+{
+    struct thread *th = get_sb_vm_thread();
+    for (struct stack_bridge *b = active_bridge(th); b; b = next_attached(b))
+        if (b->parked.control_start <= address && address < b->parked.control_end)
+            return 1;
+    return 0;
+}
+
+/* ADDRESS is in a frame of the running stack or of an attached one.
+ * Return the [frame pointer, return PC] pair that the resumer of that
+ * stack pushed before the switch, or NULL for the thread's first stack
+ * and for any other address. */
+lispobj *stack_segment_resumer_frame(lispobj *address)
+{
+    struct thread *th = get_sb_vm_thread();
+    struct stack_bridge *b = active_bridge(th);
+    if (!b) return NULL;
+    if (th->control_stack_start <= address && address < th->control_stack_end)
+        return b->parked.cfp;
+    for (; b; b = next_attached(b))
+        if (b->parked.control_start <= address && address < b->parked.control_end) {
+            b = next_attached(b);
+            return b ? b->parked.cfp : NULL;
+        }
+    return NULL;
+}
+
+/* A suspended computation is on no call chain, but its frames are
+ * intact. TOKEN names one suspension, as the Lisp boundary recorded it.
+ * Return the [frame pointer, return PC] pair saved when its stack
+ * suspended and the live range of that stack, or NULL when the token no
+ * longer names a suspended stack. Only the owning thread may ask. */
+lispobj *stack_segment_suspended_frame(uword_t token, uword_t *start, uword_t *end)
+{
+    struct thread *th = get_sb_vm_thread();
+    *start = *end = 0;
+    if (!token) return NULL;
+    for (struct stack_bridge *b = th->stack_bridges; b; b = b->previous)
+        if (b->token == token) {
+            if (!b->suspended || b->state != STACK_RUNNING) return NULL;
+            *start = (uword_t)b->parked.control_start;
+            *end = (uword_t)b->parked.control_end;
+            return b->parked.cfp;
+        }
+    return NULL;
+}
+
+/* The profiler's signal handler follows the same chain, one stack per
+ * call. The attached bridges at the head of the list change only with
+ * the blockable signals masked, SIGPROF among them, as does every stack
+ * switch, so the handler sees that part whole. Retiring a completed
+ * bridge can interleave, but that one is suspended and never visited.
+ * *CURSOR starts as NULL. Return the resumer's
+ * [frame pointer, return PC] pair and the live range it lies in, or
+ * NULL after the thread's first stack. */
+lispobj *stack_segment_next_resumer(struct thread *th, void **cursor,
+                                    uword_t *start, uword_t *end)
+{
+    struct stack_bridge *b = *cursor ? next_attached(*cursor) : active_bridge(th);
+    if (!b) return NULL;
+    *cursor = b;
+    *start = (uword_t)b->parked.control_start;
+    *end = (uword_t)b->parked.control_end;
+    return b->parked.cfp;
+}
+
+uword_t call_on_stack_segment(lispobj entry)
+{
+    struct thread *th = get_sb_vm_thread();
+    if (!transfer_allowed(th)) return 0;
+    size_t control_size = thread_control_stack_size;
+    size_t stack_size = control_size + BINDING_STACK_SIZE + ALIEN_STACK_SIZE;
+    size_t size = stack_size + sizeof(struct stack_bridge);
+    sigset_t mask;
+    block_blockable_signals(&mask);
+    if (th->cached_stack && th->cached_stack->size != size)
+        free_cached_stack(th);
+    struct stack_bridge *b = th->cached_stack;
+    char *memory;
+    if (b) {
+        th->cached_stack = b->previous;
+        memory = b->memory;
+    } else {
+        memory = os_allocate(size);
+        if (!memory) {
+            thread_sigmask(SIG_SETMASK, &mask, NULL);
+            return 0;
+        }
+        b = (void*)(memory + stack_size);
+        struct thread child = {
+            .control_stack_end = (lispobj*)(memory + control_size),
+            .binding_stack_start = (lispobj*)(memory + control_size),
+            .alien_stack_start = (lispobj*)(memory + control_size + BINDING_STACK_SIZE)
+        };
+        protect_control_stack_hard_guard_page(1, &child);
+        protect_control_stack_guard_page(1, &child);
+        protect_binding_stack_hard_guard_page(1, &child);
+        protect_binding_stack_guard_page(1, &child);
+        protect_alien_stack_hard_guard_page(1, &child);
+        protect_alien_stack_guard_page(1, &child);
+    }
+    *b = (struct stack_bridge) {
+        .entry = entry, .memory = memory, .size = size, .sp = b, .mask = mask,
+        .parked = {
+            .control_start = (lispobj*)memory,
+            .control_end = (lispobj*)memory,
+            .binding_start = (lispobj*)(memory + control_size),
+            .binding_end = (lispobj*)(memory + control_size)
+        },
+        .control_limit = (lispobj*)(memory + control_size),
+        .alien_start = (lispobj*)(memory + control_size + BINDING_STACK_SIZE),
+        .alien_pointer = (lispobj*)b
+    };
+    b->owner = active_bridge(th);
+    link_bridge_after(th, NULL, b);
+    b->parked.next = th->inactive_stacks;
+    if (b->parked.next) ((struct stack_bridge*)b->parked.next)->root_newer = &b->parked;
+    th->inactive_stacks = &b->parked;
+    return drive_stack(th, b, run_on_child_stack);
+}
+
+int suspend_stack_segment(void)
+{
+    struct thread *th = get_sb_vm_thread();
+    struct stack_bridge *b = active_bridge(th);
+    if (!b || !transfer_allowed(th) || read_TLS(PINNED_OBJECTS, th) != b->pins)
+        return 0;
+    block_blockable_signals(&b->mask);
+    exchange_stacks(th, b, false, NULL);
+    thread_sigmask(SIG_SETMASK, &b->mask, NULL);
+    return 1;
+}
+
+static uword_t resume_bridge(struct thread *th, struct stack_bridge *b, uword_t token)
+{
+    if (!b || b->token != token || !b->suspended || b->state != STACK_RUNNING ||
+        (b->owner && b->owner->suspended) || !transfer_allowed(th))
+        return 0;
+    block_blockable_signals(&b->mask);
+    // The owning scope must still be active, but the clause can surround
+    // RESUME with another handler. Make B the active bridge above that
+    // resumer. Its parked descriptor stays linked in the GC list.
+    unlink_bridge(th, b);
+    link_bridge_after(th, NULL, b);
+    return drive_stack(th, b, NULL);
+}
+
+/* A stack that was suspended a moment ago is near the front. */
+uword_t resume_stack_segment(uword_t token)
+{
+    struct thread *th = get_sb_vm_thread();
+    struct stack_bridge *b = th->stack_bridges;
+    while (b && b->token != token) b = b->previous;
+    return resume_bridge(th, b, token);
+}
+
+/* A parked stack can be anywhere among thousands. Its owner kept the
+ * address that stack_segment_can_park returned, and vouches that the
+ * mapping still exists. The token still has to match. */
+uword_t resume_parked_stack_segment(struct stack_bridge *b, uword_t token)
+{
+    return resume_bridge(get_sb_vm_thread(), b, token);
+}
+#endif
 #endif
 
 static struct thread* recyclebin_threads;

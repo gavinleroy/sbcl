@@ -13,6 +13,55 @@
 
 (in-package "SB-C")
 
+#+sb-effects
+(deftransform sb-effects::%stack-resumption-p ((clause) * * :node node)
+  ;; Inspect the actual compiled clause after local call analysis. Only
+  ;; the handle argument of the private transfer functions is borrowed.
+  ;; A handle passed as an input value, for example, escapes to the child.
+  (delay-ir1-transform node :constraint)
+  (let ((checked nil))
+    (labels ((safe-var-p (var)
+               ;; A binding or an argument type check can expose the
+               ;; handle, even when the body never reads the parameter.
+               (and var
+                    (not (lambda-var-sets var))
+                    (not (lambda-var-specvar var))
+                    (not (lambda-var-arg-info var))
+                    (eq (leaf-type var) *universal-type*)
+                    (or (memq var checked)
+                        (progn
+                          (push var checked)
+                          (loop with home = (lambda-home (lambda-var-home var))
+                                for ref in (leaf-refs var)
+                                always (and (eq home (node-home-lambda ref))
+                                            (safe-use-p ref)))))))
+             (safe-use-p (ref)
+               (let* ((arg (ref-lvar ref))
+                      (call (and arg (lvar-dest arg))))
+                 (and (basic-combination-p call)
+                      (eq ref (lvar-uses arg))
+                      ;; In a multiple-value call only a separate first
+                      ;; group consisting of K alone proves its position.
+                      (eq arg (first (basic-combination-args call)))
+                      (case (basic-combination-kind call)
+                        (:local
+                         (if (mv-combination-p call)
+                             ;; A fixed-count MV call can leave a dead
+                             ;; binding as well as the real transfer.
+                             (let ((var (first (mv-bind-vars arg))))
+                               (and var (lambda-var-deleted var)))
+                             (safe-var-p (first (lambda-vars (combination-lambda call))))))
+                        (:full
+                         (case (lvar-fun-name (basic-combination-fun call) t)
+                           (sb-effects::%resume (>= (length (basic-combination-args call)) 3))
+                           (sb-effects::%discontinue
+                            (and (combination-p call) (= (length (combination-args call)) 5))))))))))
+      (let* ((ref (principal-lvar-ref clause))
+             (xep (and ref (ref-leaf ref)))
+             (fun (and (lambda-p xep) (functional-kind-eq xep external)
+                       (functional-entry-fun xep))))
+        (and (lambda-p fun) (safe-var-p (first (lambda-vars fun))) t)))))
+
 ;;; We turn IDENTITY into PROG1 so that it is obvious that it just
 ;;; returns the first value of its argument. Ditto for VALUES with one
 ;;; arg.

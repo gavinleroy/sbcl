@@ -623,6 +623,12 @@ prepare_to_save(char *filename, char *runtime, void **runtime_bytes,
         fprintf(stderr, "Can't save image with more than one executing thread\n");
         return NULL;
     }
+#ifdef LISP_FEATURE_SB_EFFECTS
+    if (all_threads->inactive_stacks) {
+        fprintf(stderr, "Can't save image with inactive stacks\n");
+        return NULL;
+    }
+#endif
 
     if (runtime) {
         *runtime_bytes = load_runtime(runtime, runtime_size);
